@@ -1,7 +1,7 @@
 {
   "id": "forkly",
   "name": "Forkly",
-  "description": "Native chat forking, universal message rewind & edit, pinned Context Start with live Context Window tracking, and unified Turn stats across Antigravity, Pi, Codex, Claude Code, and OpenCode.",
+  "description": "Native chat forking, universal message rewind & edit, pinned Context Start with live Context Window tracking, and unified Turn stats across Antigravity, Pi, Codex, Claude Code, OpenCode, and Devin CLI.",
   "icon": "assets/icon.png",
   "media": [
     "assets/hero.png",

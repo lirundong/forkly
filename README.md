@@ -1,13 +1,13 @@
 # Forkly
 
-Native chat forking, universal message rewind & edit, pinned Context Start with live Context Window tracking, and unified Pi-style Turn stats for [Paseo](https://paseo.sh). Fork any conversation up to any message without summary attachments, rewind & edit past messages, pin where model context begins, and view consistent OpenCode-style Context Window metrics (plus subscription/credit limits) and Pi-style Turn stats across Antigravity, Codex, Claude Code, OpenCode, and Pi on Desktop, Web, iOS, and Android.
+Native chat forking, universal message rewind & edit, pinned Context Start with live Context Window tracking, and unified Pi-style Turn stats for [Paseo](https://paseo.sh). Fork any conversation up to any message without summary attachments, rewind & edit past messages, pin where model context begins, and view consistent OpenCode-style Context Window metrics (plus subscription/credit limits) and Pi-style Turn stats across Antigravity, Codex, Claude Code, OpenCode, Pi, and Devin CLI on Desktop, Web, iOS, and Android.
 
 ![Forkly Hero](assets/hero.png)
 
 ## Features
 
 - **Overrides Paseo's native fork icon everywhere (Desktop, Web, iOS & Android):** One click/tap on the built-in fork symbol clones the conversation up to that exact reply and names the tab `<chat name> #n` (where `n` is the number of user messages prior to the fork point).
-- **Universal Rewind & Edit Message (zero archived duplicates):** Enables Paseo's native `↩ Rewind conversation` menu beneath every user message on Antigravity, Codex, and Claude Code across Desktop, Web, iOS, and Android, and provides automatic Forkly fallback for Pi and OpenCode whenever a chat is hibernated, missing a native message ID, crossing a harness switch, or native rewind fails. Rewinding truncates the provider session before that message, swaps the chat in place, and deletes the replaced pre-rewind chat cleanly so no archived copy is created.
+- **Universal Rewind & Edit Message (zero archived duplicates):** Enables Paseo's native `↩ Rewind conversation` menu beneath every user message on Antigravity, Codex, Claude Code, and Devin CLI across Desktop, Web, iOS, and Android, and provides automatic Forkly fallback for Pi and OpenCode whenever a chat is hibernated, missing a native message ID, crossing a harness switch, or native rewind fails. Rewinding truncates the provider session before that message, swaps the chat in place, and deletes the replaced pre-rewind chat cleanly so no archived copy is created.
 - **Pin Context Start ("Keep context from here onwards"):** Adds a toggle button beside both the Rewind button (on user messages) and the Fork button (under assistant replies). Selecting a pin isolates model context for new messages strictly from that message onwards while leaving your full Paseo chat timeline intact. Only one pin can be active per session: clicking another switches the selection automatically, and clicking the selected pin again unselects it and restores full conversation context. Works across single-harness and multi-harness sessions, and backs up pre-reset native sessions so earlier turns stay forkable.
 - **Preserves attachments across the whole conversation on Fork & Rewind:** Keeps uploaded images and attachments on every previous message in forked and rewound chats (both in Paseo's timeline and in Antigravity's `.user_uploaded` directories, including shadow plugin homes), and restores the rewound message's attachments right alongside its text in the composer across all providers (including native Pi & OpenCode rewinds).
 - **Preserves your current harness, model, thinking level, and permissions:** Keeps whatever harness, model, thinking option, permissions mode, and provider toggles you currently have selected before rewinding or forking instead of reverting to earlier turn settings.
@@ -33,6 +33,7 @@ Native chat forking, universal message rewind & edit, pinned Context Start with 
 | **Claude Code** | Yes | Yes (via Forkly, no archived copy) | Yes | Yes | `~/.claude/projects/*/*.jsonl` |
 | **OpenCode** | Yes | Built-in native (v2) / Forkly fallback | Yes | Yes | Local OpenCode v2 HTTP API / `~/.local/share/opencode/opencode.db` |
 | **Pi** | Yes | Built-in native / Forkly fallback | Yes | Yes | `~/.pi/agent/sessions/*/*.jsonl` |
+| **Devin CLI** | Yes | Yes (via Forkly, no archived copy) | Yes (native system node) | Not yet | `~/.local/share/devin/cli/sessions.db` (`$XDG_DATA_HOME`) |
 
 ## Requirements
 

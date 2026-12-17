@@ -18,7 +18,7 @@ export interface NativeCutoffHint {
   overrideSourceFile?: string;
 }
 
-interface NativeTurnDescriptor {
+export interface NativeTurnDescriptor {
   id?: string;
   text?: string;
 }
@@ -67,7 +67,7 @@ function normalizeMatchText(text: string | undefined): string {
   return (text ?? "").replace(/\s+/g, " ").trim();
 }
 
-function resolveCutoff(
+export function resolveCutoff(
   totalTurns: number,
   cutoffTurn?: number,
   nativeTurns?: readonly NativeTurnDescriptor[],
@@ -2140,6 +2140,8 @@ export function findPreResetBackup(
   provider: string,
   rawSessionId: string,
 ): string | undefined {
+  // Devin keeps pre-reset turns in its own message tree instead of a backup file.
+  if (provider === "devin") return undefined;
   const candidate = getBackupFilePath(agentId, provider, rawSessionId);
   return existsSync(candidate) ? candidate : undefined;
 }
@@ -2391,7 +2393,7 @@ export async function resetProviderSessionToEmpty(params: {
   return false;
 }
 
-const SWITCH_SUMMARY_BLOCK_RE = /<chat-history-summary>[\s\S]*?<\/chat-history-summary>\s*/g;
+export const SWITCH_SUMMARY_BLOCK_RE = /<chat-history-summary>[\s\S]*?<\/chat-history-summary>\s*/g;
 
 /**
  * Strips Paseo's unfiltered `<chat-history-summary>...</chat-history-summary>` from turn 1 of a

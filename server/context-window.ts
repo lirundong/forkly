@@ -8,6 +8,7 @@ import {
   stripSwitchHandoffFromSession,
   type AgentPersistenceLike,
 } from "./forkers";
+import { seedDevinContextWindow, stripDevinSwitchHandoff } from "./devin";
 import { withLocalDaemon } from "./local-daemon";
 
 export interface ContextTimelineEntry {
@@ -535,13 +536,18 @@ export async function applyContextWindowForAgent(params: {
       if (agent.status === "running") {
         await withLocalDaemon((d) => d.cancelAgent(agentId)).catch(() => undefined);
       }
-      resetPerformed = await resetProviderSessionToEmpty({
-        agentId,
-        provider: agent.provider,
-        rawSessionId: rawSid,
-        nativeHandle: agent.persistence?.nativeHandle ?? null,
-        cwd: agent.cwd,
-      });
+      resetPerformed =
+        agent.provider === "devin"
+          ? // Paseo's ACP integration ignores appendSystemPrompt, so Devin receives the active
+            // context natively as a system node on a fresh chain linked to the previous head.
+            seedDevinContextWindow({ rawSessionId: rawSid, prompt, mode: "reset" })
+          : await resetProviderSessionToEmpty({
+              agentId,
+              provider: agent.provider,
+              rawSessionId: rawSid,
+              nativeHandle: agent.persistence?.nativeHandle ?? null,
+              cwd: agent.cwd,
+            });
     }
 
     const next: StoredAgentContextState = {
@@ -596,12 +602,23 @@ export async function cleanupPostSwitchHandoffIfNeeded(agentId: string): Promise
         : null);
     if (!rawSid) return;
 
-    const stripped = await stripSwitchHandoffFromSession({
-      provider: agent.provider,
-      rawSessionId: rawSid,
-      nativeHandle: agent.persistence?.nativeHandle ?? null,
-      cwd: agent.cwd,
-    });
+    let stripped: boolean;
+    if (agent.provider === "devin") {
+      stripped = stripDevinSwitchHandoff(rawSid);
+      // Devin cannot receive `baseContextPrompt` via appendSystemPrompt, so carry it natively.
+      if (state.baseContextPrompt) {
+        stripped =
+          seedDevinContextWindow({ rawSessionId: rawSid, prompt: state.baseContextPrompt, mode: "prepend" }) ||
+          stripped;
+      }
+    } else {
+      stripped = await stripSwitchHandoffFromSession({
+        provider: agent.provider,
+        rawSessionId: rawSid,
+        nativeHandle: agent.persistence?.nativeHandle ?? null,
+        cwd: agent.cwd,
+      });
+    }
 
     state.suppressSwitchHandoff = false;
     state.appliedSessionId = rawSid;

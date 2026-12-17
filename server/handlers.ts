@@ -2,6 +2,7 @@ import type { RpcInput } from "@getpaseo/plugin";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import {
   isSupportedProvider,
+  SUPPORTED_PROVIDERS,
   type applyContextWindowRpc,
   type finalizeRewindRpc,
   type forkAtTurnRpc,
@@ -48,6 +49,7 @@ import {
   type SourceTurnPromptMeta,
   type UserTurnAttachments,
 } from "./forkers";
+import { forkDevinSession, renameDevinSessionBestEffort } from "./devin";
 import { type LocalDaemon, withLocalDaemon } from "./local-daemon";
 import {
   collectAgentContextWindowData,
@@ -746,6 +748,8 @@ async function runNativeForker(
       return forkClaudeSession(rawSid, cwd, cutoffTurn, hint);
     case "opencode":
       return forkOpenCodeSession(rawSid, cutoffTurn, hint);
+    case "devin":
+      return forkDevinSession(rawSid, cutoffTurn, hint);
     default:
       throw new Error(`Unsupported provider: ${provider}`);
   }
@@ -1033,7 +1037,7 @@ export async function listTurns(
     return {
       supported: false,
       provider: agent.provider,
-      reason: `Forkly supports Antigravity, Pi, Codex, Claude Code, and OpenCode (this chat uses ${agent.provider}).`,
+      reason: `Forkly supports Antigravity, Pi, Codex, Claude Code, OpenCode, and Devin CLI (this chat uses ${agent.provider}).`,
       turns: [],
     };
   }
@@ -1100,7 +1104,7 @@ export async function forkAtTurn(
   );
   if (!isSupportedProvider(segment.provider)) {
     throw new Error(
-      `Message #${resolvedCutoff} belongs to provider "${segment.provider}", which Forkly does not support. Supported: antigravity, pi, codex, claude, opencode.`,
+      `Message #${resolvedCutoff} belongs to provider "${segment.provider}", which Forkly does not support. Supported: ${SUPPORTED_PROVIDERS.join(", ")}.`,
     );
   }
   if (!segment.rawSessionId) {
@@ -1124,6 +1128,8 @@ export async function forkAtTurn(
 
   if (segment.provider === "opencode") {
     await renameOpenCodeSessionBestEffort(forkResult.importSessionId, forkTitle);
+  } else if (segment.provider === "devin") {
+    renameDevinSessionBestEffort(forkResult.importSessionId, forkTitle);
   }
 
   const inheritedTimestamps = extractInheritedTimestamps(parent);
@@ -1260,6 +1266,8 @@ export async function rewindToMessage(
     );
     if (segment.provider === "opencode" && parent.title) {
       await renameOpenCodeSessionBestEffort(forkResult.importSessionId, parent.title);
+    } else if (segment.provider === "devin" && parent.title) {
+      renameDevinSessionBestEffort(forkResult.importSessionId, parent.title);
     }
 
     const priorPreviousSessions = selectPriorPreviousSessions(

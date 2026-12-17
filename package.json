@@ -2,7 +2,7 @@
   "name": "forkly",
   "version": "1.4.5",
   "private": true,
-  "description": "Native chat forking, universal message rewind & edit, pinned Context Start with live Context Window tracking, and unified Turn stats across Antigravity, Pi, Codex, Claude Code, and OpenCode.",
+  "description": "Native chat forking, universal message rewind & edit, pinned Context Start with live Context Window tracking, and unified Turn stats across Antigravity, Pi, Codex, Claude Code, OpenCode, and Devin CLI.",
   "license": "MIT",
   "repository": {
     "type": "git",
