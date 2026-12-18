@@ -39,6 +39,7 @@ import {
   findPreResetBackup,
   type OpenCodePreResetBackup,
 } from "./forkers";
+import { getDevinSessionsDbPath, readDevinLogicalTurns, type DevinTurnMessage } from "./devin";
 import { withLocalDaemon } from "./local-daemon";
 
 interface NativeTurnStats {
@@ -1781,6 +1782,165 @@ async function readPiFileTurns(filePath: string): Promise<NativeTurnStats[]> {
 // Segment Reader & Multi-Harness Timeline Alignment
 // ============================================================================
 
+// ============================================================================
+// Devin CLI (SQLite $XDG_DATA_HOME/devin/cli/sessions.db, read-only)
+// ============================================================================
+
+function devinMessageMs(message: DevinTurnMessage): number | null {
+  return parseIsoMs(message.metadata.created_at);
+}
+
+/** Builds per-turn stats from Devin's per-reply `metadata.metrics` (one entry per model request). */
+function buildDevinTurnStats(
+  turnIndex: number,
+  user: DevinTurnMessage,
+  messages: readonly DevinTurnMessage[],
+): NativeTurnStats {
+  const startedAtMs = devinMessageMs(user);
+  let lastEventMs: number | null = startedAtMs;
+  let model: string | null = null;
+  let steps = 0;
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let cacheReadTokens = 0;
+  let cacheWriteTokens = 0;
+  let hasUsage = false;
+  let modelMs = 0;
+  let hasModelMs = false;
+  let ttftSum = 0;
+  let ttftCount = 0;
+  let firstStepPromptTokens: number | null = null;
+  let lastStepContextTokens: number | null = null;
+  let lastStepCacheHitPct: number | null = null;
+  const seenRequests = new Set<string>();
+  const openTools = new Map<string, number>();
+  const toolIntervals: Array<[number, number]> = [];
+
+  for (const message of messages) {
+    const ts = devinMessageMs(message);
+    if (message.role === "tool") {
+      const toolStart = message.toolCallId ? openTools.get(message.toolCallId) : undefined;
+      if (toolStart !== undefined && ts !== null && ts >= toolStart) {
+        toolIntervals.push([toolStart, ts]);
+        openTools.delete(message.toolCallId!);
+      }
+      if (ts !== null && (lastEventMs === null || ts > lastEventMs)) lastEventMs = ts;
+      continue;
+    }
+    if (message.role !== "assistant") continue;
+    if (ts !== null && (lastEventMs === null || ts > lastEventMs)) lastEventMs = ts;
+    if (ts !== null) for (const id of message.toolCallIds) openTools.set(id, ts);
+
+    const meta = message.metadata;
+    if (typeof meta.generation_model === "string" && meta.generation_model) model = meta.generation_model;
+    // A reply can be stored more than once for the same model request; count each request once.
+    const requestKey = typeof meta.request_id === "string" && meta.request_id ? meta.request_id : null;
+    if (requestKey) {
+      if (seenRequests.has(requestKey)) continue;
+      seenRequests.add(requestKey);
+    }
+    steps += 1;
+
+    const metrics =
+      meta.metrics && typeof meta.metrics === "object" ? (meta.metrics as Record<string, unknown>) : null;
+    if (!metrics) continue;
+    const stepIn = numOrNull(metrics.input_tokens);
+    const stepOut = numOrNull(metrics.output_tokens);
+    if (stepIn !== null && stepOut !== null) {
+      // Devin reports `input_tokens` without cache reads/writes, like Anthropic usage.
+      const stepCacheRead = numOrNull(metrics.cache_read_tokens) ?? 0;
+      const stepCacheWrite = numOrNull(metrics.cache_creation_tokens) ?? 0;
+      hasUsage = true;
+      inputTokens += stepIn;
+      outputTokens += stepOut;
+      cacheReadTokens += stepCacheRead;
+      cacheWriteTokens += stepCacheWrite;
+      const stepPrompt =
+        numOrNull(metrics.context_input_tokens) ?? stepIn + stepCacheRead + stepCacheWrite;
+      if (firstStepPromptTokens === null && stepPrompt > 0) firstStepPromptTokens = stepPrompt;
+      if (stepPrompt + stepOut > 0) lastStepContextTokens = stepPrompt + stepOut;
+      const stepCachePct = computeCacheHitPercent({
+        input: stepIn,
+        cacheRead: stepCacheRead,
+        cacheWrite: stepCacheWrite,
+      });
+      if (stepCachePct !== null) lastStepCacheHitPct = stepCachePct;
+    }
+    const totalMs = numOrNull(metrics.total_time_ms);
+    if (totalMs !== null && totalMs >= 0) {
+      modelMs += totalMs;
+      hasModelMs = true;
+    }
+    const ttftMs = numOrNull(metrics.ttft_ms);
+    if (ttftMs !== null && ttftMs >= 0) {
+      ttftSum += ttftMs;
+      ttftCount += 1;
+    }
+  }
+
+  const toolMs = toolIntervals.length > 0 ? totalIntervalsMs(toolIntervals) : null;
+  const elapsedMs =
+    startedAtMs !== null && lastEventMs !== null && lastEventMs >= startedAtMs
+      ? lastEventMs - startedAtMs
+      : null;
+
+  return {
+    turnIndex,
+    userText: user.content,
+    startedAtMs,
+    endedAtMs: lastEventMs,
+    hasOutput: steps > 0,
+    lastStepContextTokens,
+    firstStepPromptTokens,
+    lastStepCacheHitPct,
+    data: {
+      model,
+      elapsedMs,
+      modelMs: hasModelMs ? modelMs : null,
+      toolMs,
+      ttftMs: ttftCount > 0 ? ttftSum / ttftCount : null,
+      ttftCount: ttftCount > 0 ? ttftCount : null,
+      steps: steps > 0 ? steps : null,
+      inputTokens: hasUsage ? inputTokens : null,
+      outputTokens: hasUsage ? outputTokens : null,
+      cacheReadTokens: hasUsage ? cacheReadTokens : null,
+      cacheWriteTokens: hasUsage ? cacheWriteTokens : null,
+    },
+  };
+}
+
+const devinSplitCache = new Map<string, { signature: string; split: SplitNativeSegmentTurns }>();
+
+/**
+ * Devin keeps the whole conversation in one message tree, so a Context Start reset needs no backup
+ * file: turns before the latest reset come back as `backup`, turns after it as `live`.
+ */
+function readDevinDbSplitTurns(sessionId: string): SplitNativeSegmentTurns {
+  const dbPath = getDevinSessionsDbPath();
+  if (!existsSync(dbPath)) return { merged: [], live: [], backup: [] };
+  const signature = getFileSignature(dbPath);
+  const cacheKey = `${dbPath}:${sessionId}`;
+  const hit = devinSplitCache.get(cacheKey);
+  if (signature && hit?.signature === signature) return hit.split;
+
+  const logical = readDevinLogicalTurns(sessionId);
+  const merged = logical.map((turn, idx) => buildDevinTurnStats(idx, turn.user, turn.messages));
+  const split: SplitNativeSegmentTurns = {
+    merged,
+    live: merged.filter((_, idx) => logical[idx]!.live),
+    backup: merged.filter((_, idx) => !logical[idx]!.live),
+  };
+  if (signature) {
+    devinSplitCache.delete(cacheKey);
+    devinSplitCache.set(cacheKey, { signature, split });
+    if (devinSplitCache.size > MAX_CACHE_ENTRIES) {
+      const oldest = devinSplitCache.keys().next().value;
+      if (oldest !== undefined) devinSplitCache.delete(oldest);
+    }
+  }
+  return split;
+}
+
 interface SplitNativeSegmentTurns {
   merged: NativeTurnStats[];
   live: NativeTurnStats[];
@@ -1844,6 +2004,10 @@ async function readNativeSegmentSplitTurns(params: {
     const live = readOpenCodeDbTurns(rawSessionId);
     const backup = backupFile ? await readOpenCodeBackupTurns(backupFile) : [];
     return { merged: mergeWithBackup(live, backup), live, backup };
+  }
+
+  if (provider === "devin") {
+    return readDevinDbSplitTurns(rawSessionId);
   }
 
   if (provider === "pi") {

@@ -1,7 +1,7 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 
-export const SUPPORTED_PROVIDERS = ["antigravity", "pi", "codex", "claude", "opencode"] as const;
+export const SUPPORTED_PROVIDERS = ["antigravity", "pi", "codex", "claude", "opencode", "devin"] as const;
 export type SupportedProvider = (typeof SUPPORTED_PROVIDERS)[number];
 
 export function isSupportedProvider(provider: string | null | undefined): boolean {

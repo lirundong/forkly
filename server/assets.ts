@@ -81,7 +81,7 @@ export async function getListingAssets(): Promise<ListingAssetsPayload> {
       overview: "",
       version: "1.4.5",
       description:
-        "Native chat forking, universal message rewind & edit, pinned Context Start with live Context Window tracking, and unified Turn stats across Antigravity, Pi, Codex, Claude Code, and OpenCode.",
+        "Native chat forking, universal message rewind & edit, pinned Context Start with live Context Window tracking, and unified Turn stats across Antigravity, Pi, Codex, Claude Code, OpenCode, and Devin CLI.",
     };
   }
 
@@ -114,7 +114,7 @@ export async function getListingAssets(): Promise<ListingAssetsPayload> {
       id: "rewind",
       title: "Rewind & Edit",
       caption:
-        "Brings Pi-style Rewind conversation to Antigravity, Codex, and Claude Code, plus automatic Forkly fallback for OpenCode and Pi, with zero archived duplicates.",
+        "Brings Pi-style Rewind conversation to Antigravity, Codex, Claude Code, and Devin CLI, plus automatic Forkly fallback for OpenCode and Pi, with zero archived duplicates.",
       uri: rewindUri,
     });
   }
