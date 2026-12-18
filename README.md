@@ -35,7 +35,7 @@ Native chat forking, universal message rewind & edit, pinned Context Start with 
 | **Pi** | Yes | Built-in native / Forkly fallback | Yes | Yes | `~/.pi/agent/sessions/*/*.jsonl` |
 | **Devin CLI** | Yes | Yes (via Forkly, no archived copy) | Yes (native system node) | Not yet | `~/.local/share/devin/cli/sessions.db` (`$XDG_DATA_HOME`) |
 
-Devin CLI note: Paseo's ACP integration does not support `appendSystemPrompt`, so Forkly writes the active Context Start window into the Devin session itself. When you switch harness into Devin with a pin active, the first Devin turn still sees Paseo's unfiltered handoff summary; Forkly scopes the session right after that turn, and the first turn's reply stays in the conversation.
+Devin CLI note: Paseo's ACP integration does not support `appendSystemPrompt`, so Forkly writes the active Context Start window into the Devin session itself. When Forkly applies a pin as part of switching harness into Devin, the first Devin turn still sees Paseo's unfiltered handoff summary; Forkly scopes the session right after that turn, and the first turn's reply stays in the conversation.
 
 ## Requirements
 
