@@ -92,13 +92,13 @@ function assertDevinSchema(db: DatabaseSync): void {
   }
 }
 
-function openDevinDb(): DatabaseSync {
+function openDevinDb(options: { readOnly?: boolean } = {}): DatabaseSync {
   const dbPath = getDevinSessionsDbPath();
   if (!existsSync(dbPath)) {
     throw new Error(`Devin sessions database not found: ${dbPath}`);
   }
   // Devin CLI may hold the same DB open from a live `devin acp` process; wait on its locks.
-  const db = new DatabaseSync(dbPath, { timeout: 10_000 });
+  const db = new DatabaseSync(dbPath, { timeout: 10_000, readOnly: options.readOnly === true });
   try {
     assertDevinSchema(db);
   } catch (error) {
@@ -200,6 +200,13 @@ function isUserTurn(node: DevinNode, requireUserInputFlag: boolean): boolean {
   return requireUserInputFlag ? flag === true : flag !== false;
 }
 
+/** Newer Devin versions flag real user prompts with `is_user_input`; older ones do not. */
+function usesUserInputFlag(nodes: ReadonlyMap<number, DevinNode>): boolean {
+  return [...nodes.values()].some(
+    (n) => n.msg?.role === "user" && typeof n.msg.metadata?.is_user_input === "boolean",
+  );
+}
+
 function isForklyContextNode(node: DevinNode): boolean {
   return node.msg?.role === "system" && contentText(node.msg.content).startsWith(FORKLY_CONTEXT_TAG);
 }
@@ -257,6 +264,96 @@ function collectActiveChainUserTurns(
   return chain
     .slice(lastLinkIndex(nodes, chain) + 1)
     .filter((n) => isUserTurn(n, requireUserInputFlag));
+}
+
+/**
+ * Every node of the conversation ending at `headId` in logical order, following the same links as
+ * `collectLogicalUserTurns`. Nodes before the latest Context Start link are marked `live: false`.
+ */
+function collectLogicalNodes(
+  nodes: ReadonlyMap<number, DevinNode>,
+  headId: number,
+  depth = 0,
+): Array<{ node: DevinNode; live: boolean }> {
+  const chain = walkChain(nodes, headId);
+  const linkIdx = lastLinkIndex(nodes, chain);
+  const linkNode = linkIdx === -1 ? null : chain[linkIdx]!;
+  const linkTarget = linkNode ? chainContinuationOf(linkNode) : null;
+  let earlier =
+    linkTarget !== null && depth < MAX_LINK_DEPTH ? collectLogicalNodes(nodes, linkTarget, depth + 1) : [];
+  if (linkNode && typeof linkNode.meta?.summarized_from !== "number") {
+    // A Context Start link: everything before it is outside the live context window.
+    earlier = earlier.map((entry) => ({ ...entry, live: false }));
+  }
+  return [...earlier, ...chain.slice(linkIdx + 1).map((node) => ({ node, live: true }))];
+}
+
+export interface DevinTurnMessage {
+  role: string;
+  content: string;
+  toolCallIds: string[];
+  toolCallId: string | null;
+  /** Devin's per-message metadata (`created_at`, `request_id`, `metrics`, `generation_model`, ...). */
+  metadata: Record<string, unknown>;
+}
+
+export interface DevinLogicalTurn {
+  user: DevinTurnMessage;
+  /** Messages after the user prompt up to the next user turn (assistant steps, tool results, ...). */
+  messages: DevinTurnMessage[];
+  /** False for turns before the latest Context Start reset (the "backup" part of the session). */
+  live: boolean;
+}
+
+function toTurnMessage(node: DevinNode): DevinTurnMessage {
+  const metadata = node.msg?.metadata;
+  return {
+    role: typeof node.msg?.role === "string" ? node.msg.role : "",
+    content: contentText(node.msg?.content),
+    toolCallIds: toolCallIdsOf(node),
+    toolCallId: typeof node.msg?.tool_call_id === "string" ? node.msg.tool_call_id : null,
+    metadata: metadata && typeof metadata === "object" && !Array.isArray(metadata) ? metadata : {},
+  };
+}
+
+/**
+ * Read-only: returns a Devin session's logical user turns (numbered like `forkDevinSession`) with
+ * the messages of each turn, for Turn stats and Context Window data. Returns [] when the session
+ * or database is unavailable.
+ */
+export function readDevinLogicalTurns(sessionId: string): DevinLogicalTurn[] {
+  let db: DatabaseSync | null = null;
+  try {
+    db = openDevinDb({ readOnly: true });
+    const session = db.prepare("SELECT main_chain_id FROM sessions WHERE id = ?").get(sessionId) as
+      | { main_chain_id: unknown }
+      | undefined;
+    const headId =
+      session?.main_chain_id === null || session?.main_chain_id === undefined
+        ? null
+        : Number(session.main_chain_id);
+    if (headId === null) return [];
+    const nodes = loadNodes(db, sessionId);
+    if (!nodes.has(headId)) return [];
+    const requireFlag = usesUserInputFlag(nodes);
+    const turns: DevinLogicalTurn[] = [];
+    for (const { node, live } of collectLogicalNodes(nodes, headId)) {
+      if (isUserTurn(node, requireFlag)) {
+        turns.push({ user: toTurnMessage(node), messages: [], live });
+      } else if (turns.length > 0 && !isForklyContextNode(node)) {
+        turns.at(-1)!.messages.push(toTurnMessage(node));
+      }
+    }
+    return turns;
+  } catch {
+    return [];
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // Ignore close failure.
+    }
+  }
 }
 
 function toolCallIdsOf(node: DevinNode): string[] {
@@ -384,9 +481,7 @@ export function forkDevinSession(
       throw new Error("This Devin session has no saved conversation yet. Send a message first.");
     }
 
-    const requireFlag = [...nodes.values()].some(
-      (n) => n.msg?.role === "user" && typeof n.msg.metadata?.is_user_input === "boolean",
-    );
+    const requireFlag = usesUserInputFlag(nodes);
     // Paseo's timeline for this session holds either every logical turn (the chat that compacted
     // or pinned Context Start) or only the active chain (a chat imported from a compacted or scoped
     // session, which Paseo replays from `main_chain_id`). Number turns the same way Paseo does, so
