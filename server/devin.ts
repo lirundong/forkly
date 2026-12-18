@@ -108,6 +108,11 @@ function openDevinDb(): DatabaseSync {
   return db;
 }
 
+/** `DatabaseSync#isTransaction` needs Node 22.16+; on older Node assume the transaction is gone. */
+function isInTransaction(db: DatabaseSync): boolean {
+  return (db as { isTransaction?: unknown }).isTransaction === true;
+}
+
 /** Runs `work` inside a short write transaction so concurrent Devin writers see an atomic change. */
 function withDevinWriteTransaction<T>(work: (db: DatabaseSync) => T): T {
   const db = openDevinDb();
@@ -211,6 +216,15 @@ function chainContinuationOf(node: DevinNode): number | null {
   return null;
 }
 
+/** Index of the last node on `chain` that links back to an earlier chain, or -1. */
+function lastLinkIndex(nodes: ReadonlyMap<number, DevinNode>, chain: readonly DevinNode[]): number {
+  for (let i = chain.length - 1; i >= 0; i -= 1) {
+    const target = chainContinuationOf(chain[i]!);
+    if (target !== null && nodes.has(target) && target < chain[i]!.id) return i;
+  }
+  return -1;
+}
+
 /**
  * Returns every logical user turn of the conversation ending at `headId`, oldest first, following
  * compaction and Context Start links back into earlier chains so turn numbering matches Paseo's
@@ -223,22 +237,26 @@ function collectLogicalUserTurns(
   depth = 0,
 ): DevinNode[] {
   const chain = walkChain(nodes, headId);
-  let linkIdx = -1;
-  let linkTarget: number | null = null;
-  for (let i = chain.length - 1; i >= 0; i -= 1) {
-    const target = chainContinuationOf(chain[i]!);
-    if (target !== null && nodes.has(target) && target < chain[i]!.id) {
-      linkIdx = i;
-      linkTarget = target;
-      break;
-    }
-  }
+  const linkIdx = lastLinkIndex(nodes, chain);
+  const linkTarget = linkIdx === -1 ? null : chainContinuationOf(chain[linkIdx]!);
   const earlier =
     linkTarget !== null && depth < MAX_LINK_DEPTH
       ? collectLogicalUserTurns(nodes, linkTarget, requireUserInputFlag, depth + 1)
       : [];
   const later = chain.slice(linkIdx + 1).filter((n) => isUserTurn(n, requireUserInputFlag));
   return [...earlier, ...later];
+}
+
+/** User turns on the active chain after its last link: what Paseo replays when importing it. */
+function collectActiveChainUserTurns(
+  nodes: ReadonlyMap<number, DevinNode>,
+  headId: number,
+  requireUserInputFlag: boolean,
+): DevinNode[] {
+  const chain = walkChain(nodes, headId);
+  return chain
+    .slice(lastLinkIndex(nodes, chain) + 1)
+    .filter((n) => isUserTurn(n, requireUserInputFlag));
 }
 
 function toolCallIdsOf(node: DevinNode): string[] {
@@ -323,14 +341,7 @@ function preferVisibleHistoryCut(nodes: ReadonlyMap<number, DevinNode>, cutId: n
   let current = cutId;
   for (let guard = 0; guard < MAX_LINK_DEPTH; guard += 1) {
     const chain = walkChain(nodes, current);
-    let linkIdx = -1;
-    for (let i = chain.length - 1; i >= 0; i -= 1) {
-      const target = chainContinuationOf(chain[i]!);
-      if (target !== null && nodes.has(target) && target < chain[i]!.id) {
-        linkIdx = i;
-        break;
-      }
-    }
+    const linkIdx = lastLinkIndex(nodes, chain);
     if (linkIdx === -1) return current;
     const afterLink = chain.slice(linkIdx + 1);
     if (afterLink.some((n) => n.msg?.role === "user")) return current;
@@ -376,7 +387,17 @@ export function forkDevinSession(
     const requireFlag = [...nodes.values()].some(
       (n) => n.msg?.role === "user" && typeof n.msg.metadata?.is_user_input === "boolean",
     );
-    const turns = collectLogicalUserTurns(nodes, headId, requireFlag);
+    // Paseo's timeline for this session holds either every logical turn (the chat that compacted
+    // or pinned Context Start) or only the active chain (a chat imported from a compacted or scoped
+    // session, which Paseo replays from `main_chain_id`). Number turns the same way Paseo does, so
+    // repeated prompts such as "continue" cannot resolve to a turn from the wrong chain.
+    const fullTurns = collectLogicalUserTurns(nodes, headId, requireFlag);
+    const activeTurns = collectActiveChainUserTurns(nodes, headId, requireFlag);
+    const expected = hint?.expectedSegmentTurns;
+    const turns =
+      expected !== undefined && expected !== fullTurns.length && expected === activeTurns.length
+        ? activeTurns
+        : fullTurns;
     const totalTurns = turns.length;
     const nativeTurns: NativeTurnDescriptor[] = turns.map((n) => ({
       id: typeof n.msg?.message_id === "string" ? n.msg.message_id : undefined,
@@ -408,10 +429,16 @@ export function forkDevinSession(
     });
 
     const nodeCols = tableColumns(db, "message_nodes");
-    const hasSearch = tableExists(db, "message_search");
-    const searchInsert = hasSearch
-      ? db.prepare("INSERT INTO message_search(rowid, content) VALUES (?, ?)")
-      : null;
+    // Best-effort: keep forked turns searchable in Devin's contentless FTS index. Forking does not
+    // depend on it, so a different index layout just skips indexing.
+    let searchInsert: ReturnType<DatabaseSync["prepare"]> | null = null;
+    if (tableExists(db, "message_search")) {
+      try {
+        searchInsert = db.prepare("INSERT INTO message_search(rowid, content) VALUES (?, ?)");
+      } catch {
+        searchInsert = null;
+      }
+    }
     const copiedToolCallIds = new Set<string>();
     const copiedNodeIds = new Set<number>();
     for (const node of nodes.values()) {
@@ -427,14 +454,16 @@ export function forkDevinSession(
       for (const id of toolCallIdsOf(node)) copiedToolCallIds.add(id);
       if (typeof node.msg?.tool_call_id === "string") copiedToolCallIds.add(node.msg.tool_call_id);
 
-      // Best-effort: keep forked turns searchable in Devin's contentless FTS index.
       const role = node.msg?.role;
       const text = contentText(node.msg?.content).trim();
       if (searchInsert && text && (role === "user" || role === "assistant")) {
         try {
           searchInsert.run(result.lastInsertRowid, text);
-        } catch {
-          // Search index layout differs; forking does not depend on it.
+        } catch (error) {
+          // A statement error that rolled back the whole transaction must not be swallowed, or the
+          // remaining inserts would autocommit on their own.
+          if (!isInTransaction(db)) throw error;
+          searchInsert = null;
         }
       }
     }
@@ -463,7 +492,8 @@ export function renameDevinSessionBestEffort(sessionId: string, title: string): 
 }
 
 /**
- * Scopes a Devin session's model context to `prompt` (a `<forkly-active-context>` transcript).
+ * Scopes a Devin session's model context to `prompt` (a `<forkly-active-context>` transcript),
+ * inside the caller's transaction.
  *
  * - `reset`: starts a new chain from the session's system prefix followed by a system node with
  *   the prompt, linked back to the previous head so earlier turns remain in the tree and forkable.
@@ -475,131 +505,153 @@ export function renameDevinSessionBestEffort(sessionId: string, title: string): 
  * Paseo's ACP integration does not support `appendSystemPrompt`, so this native system node is
  * how Devin receives the active context window.
  */
-export function seedDevinContextWindow(params: {
-  rawSessionId: string;
-  prompt: string;
-  mode: "reset" | "prepend";
-}): boolean {
-  const { rawSessionId, prompt, mode } = params;
-  return withDevinWriteTransaction((db) => {
-    const session = db.prepare("SELECT * FROM sessions WHERE id = ?").get(rawSessionId) as
-      | Record<string, unknown>
-      | undefined;
-    if (!session) return false;
-    const nodes = loadNodes(db, rawSessionId);
-    const headRaw = session.main_chain_id;
-    const headId = headRaw === null || headRaw === undefined ? null : Number(headRaw);
-    const chain = headId === null ? [] : walkChain(nodes, headId);
+function seedContextWindowInTransaction(
+  db: DatabaseSync,
+  rawSessionId: string,
+  prompt: string,
+  mode: "reset" | "prepend",
+): void {
+  const session = loadSessionRow(db, rawSessionId);
+  const nodes = loadNodes(db, rawSessionId);
+  const headRaw = session.main_chain_id;
+  const headId = headRaw === null || headRaw === undefined ? null : Number(headRaw);
+  const chain = headId === null ? [] : walkChain(nodes, headId);
 
-    let parent: DevinNode | null = null;
-    let prefixLength = 0;
-    for (const node of chain) {
-      if (
-        node.msg?.role !== "system" ||
-        chainContinuationOf(node) !== null ||
-        isForklyContextNode(node)
-      ) {
-        break;
-      }
-      parent = node;
-      prefixLength += 1;
+  let parent: DevinNode | null = null;
+  let prefixLength = 0;
+  for (const node of chain) {
+    if (
+      node.msg?.role !== "system" ||
+      chainContinuationOf(node) !== null ||
+      isForklyContextNode(node)
+    ) {
+      break;
     }
-    const replayed =
-      mode === "prepend" ? chain.slice(prefixLength).filter((n) => !isForklyContextNode(n)) : [];
+    parent = node;
+    prefixLength += 1;
+  }
+  const replayed =
+    mode === "prepend" ? chain.slice(prefixLength).filter((n) => !isForklyContextNode(n)) : [];
 
-    const maxRow = db
-      .prepare("SELECT MAX(node_id) AS maxId FROM message_nodes WHERE session_id = ?")
-      .get(rawSessionId) as { maxId: number | null } | undefined;
-    const newNodeId = (maxRow?.maxId ?? -1) + 1;
-    const now = new Date();
-    const message = {
-      message_id: randomUUID(),
-      role: "system",
-      content: prompt,
-      metadata: {
-        num_tokens: null,
-        is_user_input: null,
-        request_id: null,
-        metrics: null,
-        finish_reason: null,
-        created_at: now.toISOString(),
-        telemetry: { source: "system", operation: "unknown" },
-      },
-    };
-    const rowMeta: Record<string, unknown> = {
-      summarized_from: null,
-      num_tokens_preceding: null,
-      is_system_prefix: null,
-      ...(mode === "reset" && headId !== null
-        ? { extensions: { [DEVIN_CONTEXT_LINK_KEY]: headId } }
-        : {}),
-    };
-    const nodeCols = tableColumns(db, "message_nodes");
-    insertRow(db, "message_nodes", {
-      session_id: rawSessionId,
-      node_id: newNodeId,
-      parent_node_id: parent?.id ?? null,
-      chat_message: JSON.stringify(message),
-      ...(nodeCols.has("created_at") ? { created_at: Math.floor(now.getTime() / 1000) } : {}),
-      metadata: JSON.stringify(rowMeta),
-    });
-    let newHeadId = newNodeId;
-    for (const original of replayed) {
-      const row: Record<string, unknown> = {};
-      for (const [col, value] of Object.entries(original.row)) {
-        if (col === "row_id" || !nodeCols.has(col)) continue;
-        row[col] = value;
-      }
-      const copyId = newHeadId + 1;
-      insertRow(db, "message_nodes", { ...row, node_id: copyId, parent_node_id: newHeadId });
-      newHeadId = copyId;
-    }
-    db.prepare("UPDATE sessions SET main_chain_id = ?, last_activity_at = ? WHERE id = ?").run(
-      newHeadId,
-      Math.floor(now.getTime() / 1000),
-      rawSessionId,
-    );
-    return true;
+  const maxRow = db
+    .prepare("SELECT MAX(node_id) AS maxId FROM message_nodes WHERE session_id = ?")
+    .get(rawSessionId) as { maxId: number | null } | undefined;
+  const newNodeId = (maxRow?.maxId ?? -1) + 1;
+  const now = new Date();
+  const message = {
+    message_id: randomUUID(),
+    role: "system",
+    content: prompt,
+    metadata: {
+      num_tokens: null,
+      is_user_input: null,
+      request_id: null,
+      metrics: null,
+      finish_reason: null,
+      created_at: now.toISOString(),
+      telemetry: { source: "system", operation: "unknown" },
+    },
+  };
+  const rowMeta: Record<string, unknown> = {
+    summarized_from: null,
+    num_tokens_preceding: null,
+    is_system_prefix: null,
+    ...(mode === "reset" && headId !== null
+      ? { extensions: { [DEVIN_CONTEXT_LINK_KEY]: headId } }
+      : {}),
+  };
+  const nodeCols = tableColumns(db, "message_nodes");
+  insertRow(db, "message_nodes", {
+    session_id: rawSessionId,
+    node_id: newNodeId,
+    parent_node_id: parent?.id ?? null,
+    chat_message: JSON.stringify(message),
+    ...(nodeCols.has("created_at") ? { created_at: Math.floor(now.getTime() / 1000) } : {}),
+    metadata: JSON.stringify(rowMeta),
   });
+  let newHeadId = newNodeId;
+  for (const original of replayed) {
+    const row: Record<string, unknown> = {};
+    for (const [col, value] of Object.entries(original.row)) {
+      if (col === "row_id" || !nodeCols.has(col)) continue;
+      row[col] = value;
+    }
+    const copyId = newHeadId + 1;
+    insertRow(db, "message_nodes", { ...row, node_id: copyId, parent_node_id: newHeadId });
+    newHeadId = copyId;
+  }
+  db.prepare("UPDATE sessions SET main_chain_id = ?, last_activity_at = ? WHERE id = ?").run(
+    newHeadId,
+    Math.floor(now.getTime() / 1000),
+    rawSessionId,
+  );
+}
+
+/**
+ * Applies a Context Start window to a Devin session (see `seedContextWindowInTransaction`, `reset`
+ * mode). Throws if the session is missing so callers never record a window that was not applied.
+ */
+export function seedDevinContextWindow(params: { rawSessionId: string; prompt: string }): void {
+  withDevinWriteTransaction((db) =>
+    seedContextWindowInTransaction(db, params.rawSessionId, params.prompt, "reset"),
+  );
 }
 
 /** Removes Paseo's `<chat-history-summary>` handoff block from a Devin session's user messages. */
-export function stripDevinSwitchHandoff(rawSessionId: string): boolean {
+function stripSwitchHandoffInTransaction(db: DatabaseSync, rawSessionId: string): boolean {
+  const rows = db
+    .prepare(
+      "SELECT node_id, chat_message FROM message_nodes WHERE session_id = ? AND instr(chat_message, '<chat-history-summary>') > 0",
+    )
+    .all(rawSessionId) as Array<{ node_id: number; chat_message: string }>;
+  const update = db.prepare(
+    "UPDATE message_nodes SET chat_message = ? WHERE session_id = ? AND node_id = ?",
+  );
+  let modified = false;
+  for (const row of rows) {
+    const msg = parseJsonObject(row.chat_message) as DevinChatMessage | null;
+    if (!msg || msg.role !== "user") continue;
+    let changed = false;
+    const clean = (value: unknown): unknown => {
+      if (typeof value === "string") {
+        const next = value.replace(SWITCH_SUMMARY_BLOCK_RE, "");
+        if (next !== value) changed = true;
+        return next;
+      }
+      if (Array.isArray(value)) return value.map(clean);
+      if (value && typeof value === "object") {
+        return Object.fromEntries(
+          Object.entries(value as Record<string, unknown>).map(([k, v]) => [k, clean(v)]),
+        );
+      }
+      return value;
+    };
+    // Devin mirrors the prompt into metadata (e.g. ACP content blocks used for replay), so clean
+    // every string in the message rather than only `content`.
+    const next = clean(msg);
+    if (!changed) continue;
+    update.run(JSON.stringify(next), rawSessionId, row.node_id);
+    modified = true;
+  }
+  return modified;
+}
+
+/**
+ * After a harness switch into Devin with an active Context Start window: strips Paseo's unfiltered
+ * handoff summary and, when given, carries the scoped `contextPrompt` natively in front of the turns
+ * that already ran (`prepend` mode). Both happen in one transaction, so Devin never sees one without
+ * the other. Returns whether the session changed; throws if the session is missing.
+ */
+export function cleanupDevinSwitchHandoff(params: {
+  rawSessionId: string;
+  contextPrompt?: string;
+}): boolean {
+  const { rawSessionId, contextPrompt } = params;
   return withDevinWriteTransaction((db) => {
-    const rows = db
-      .prepare(
-        "SELECT node_id, chat_message FROM message_nodes WHERE session_id = ? AND instr(chat_message, '<chat-history-summary>') > 0",
-      )
-      .all(rawSessionId) as Array<{ node_id: number; chat_message: string }>;
-    const update = db.prepare(
-      "UPDATE message_nodes SET chat_message = ? WHERE session_id = ? AND node_id = ?",
-    );
-    let modified = false;
-    for (const row of rows) {
-      const msg = parseJsonObject(row.chat_message) as DevinChatMessage | null;
-      if (!msg || msg.role !== "user") continue;
-      let changed = false;
-      const clean = (value: unknown): unknown => {
-        if (typeof value === "string") {
-          const next = value.replace(SWITCH_SUMMARY_BLOCK_RE, "");
-          if (next !== value) changed = true;
-          return next;
-        }
-        if (Array.isArray(value)) return value.map(clean);
-        if (value && typeof value === "object") {
-          return Object.fromEntries(
-            Object.entries(value as Record<string, unknown>).map(([k, v]) => [k, clean(v)]),
-          );
-        }
-        return value;
-      };
-      // Devin mirrors the prompt into metadata (e.g. ACP content blocks used for replay), so clean
-      // every string in the message rather than only `content`.
-      const next = clean(msg);
-      if (!changed) continue;
-      update.run(JSON.stringify(next), rawSessionId, row.node_id);
-      modified = true;
-    }
-    return modified;
+    loadSessionRow(db, rawSessionId);
+    const stripped = stripSwitchHandoffInTransaction(db, rawSessionId);
+    if (!contextPrompt) return stripped;
+    seedContextWindowInTransaction(db, rawSessionId, contextPrompt, "prepend");
+    return true;
   });
 }
